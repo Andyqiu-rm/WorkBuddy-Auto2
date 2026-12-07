@@ -78,6 +78,7 @@
 """
 import sys, os, json, time, uuid, base64, glob, glob as _glob, shutil, subprocess, threading, queue
 import requests
+import time
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -97,6 +98,36 @@ QQ_TPL = "cb_y5Dy46tPQGGWtueMxXbe"          # 企鹅教师助手模板
 # ---------- 专家市场数据（内联，无需外部模块） ----------
 EXPERT_MARKETPLACE_URL = "https://acc-1258344699.cos.accelerate.myqcloud.com/workbuddy/expert-marketplace/expert_center.json"
 _expert_cache = None
+
+
+def api_get(s, path, *, retries=3, refresh_cb=None, **kwargs):
+    url = BASE + path
+    refreshed = False
+    for attempt in range(1, retries + 1):
+        try:
+            r = s.get(url, timeout=25, verify=False, **kwargs)
+        except requests.RequestException:
+            if attempt == retries:
+                raise
+            time.sleep(2 ** attempt)
+            continue
+        body = r.text.strip()
+        if r.status_code == 401:
+            if refresh_cb and not refreshed:
+                refreshed = True
+                refresh_cb(s)          # 刷新当前账号 token，并写回 s.headers
+                time.sleep(1)
+                continue
+            raise RuntimeError(f"401 未授权(已尝试刷新): {body[:200]}")
+        if r.status_code == 400:
+            raise RuntimeError(f"400 请求错误: {body[:200]}")
+        if r.status_code >= 500 and attempt < retries:
+            time.sleep(2 ** attempt)
+            continue
+        if not body.startswith(("{", "[")):
+            raise RuntimeError(f"非JSON响应 status={r.status_code}: {body[:200]}")
+        return r.json()
+
 
 
 def _extract_name(val):
@@ -304,6 +335,66 @@ def _rebuild_token_file(store):
         open(TOKEN_FILE, "w", encoding="utf-8").write("@".join(toks))
 
 
+def _load_store():
+    if os.path.exists(REFRESH_STORE):
+        try:
+            return json.load(open(REFRESH_STORE, encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def _save_store(store):
+    json.dump(store, open(REFRESH_STORE, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+
+
+def _entry_for_token(tok):
+    """按 AT 在 store 中定位账号，返回 (key, entry)。多账号时不会串号。"""
+    store = _load_store()
+    if tok:
+        for k, e in store.items():
+            if e.get("access_token") == tok:
+                return k, e
+        uid = uid_of(tok)
+        for k, e in store.items():
+            at = e.get("access_token", "")
+            if at and (uid_of(at) == uid or jwt_user(at) == jwt_user(tok)):
+                return k, e
+    return None, None
+
+
+def refresh_session(s):
+    """api_get 的 401 回调：刷新当前账号 token，并写回 session 和 token 文件。"""
+    auth = s.headers.get("Authorization", "")
+    tok = auth[7:].strip() if auth.startswith("Bearer ") else auth.strip()
+    key, ent = _entry_for_token(tok)
+    rt = (ent or {}).get("refresh_token", "")
+    if not rt:
+        raise RuntimeError("401 且当前账号无 refresh_token，无法自动续期")
+    try:
+        new_at, new_rt = refresh_one(rt)   # 这里必须传 RT 字符串，不能传 Session
+    except Exception as e:
+        raise RuntimeError("token 续期请求失败: %s" % str(e)[:80])
+    if not new_at:
+        raise RuntimeError("token 续期失败: %s" % new_rt)
+
+    # 关键：把新 AT 写回当前会话，否则下一次重试依然带旧 token
+    s.headers.update({"Authorization": "Bearer " + new_at})
+
+    store = _load_store()
+    real_user = jwt_user(new_at)
+    if key is None:
+        key = real_user if real_user not in ("?", "") else "acct-%d" % (len(store) + 1)
+    elif real_user not in ("?", "") and real_user != key:
+        store.pop(key, None)
+        key = real_user
+    store[key] = {"refresh_token": new_rt, "access_token": new_at,
+                  "updated": time.strftime("%Y-%m-%d %H:%M")}
+    _save_store(store)
+    _rebuild_token_file(store)
+    return new_at
+
+
 def auto_refresh():
     """启动前自动续期：距上次刷新超10天(或AT快过期)的账号自动刷新"""
     # 环境变量里的新RT合并进 store（支持随时用变量补充账号）
@@ -330,7 +421,8 @@ def auto_refresh():
         return
     try:
         store = json.load(open(REFRESH_STORE, encoding="utf-8"))
-    except Exception:
+    except Exception as e:
+        print("⚠️ wb_refresh_tokens.json 解析失败: %s" % str(e)[:100])
         return
     now = time.time()
     due = {}
@@ -362,6 +454,10 @@ def auto_refresh():
         except Exception:
             at, nrt = None, "err"
         if at:
+            real_user = jwt_user(at)
+            if real_user and real_user != "?" and real_user != user:
+                store.pop(user, None)
+                user = real_user
             store[user] = {"refresh_token": nrt, "access_token": at,
                            "updated": time.strftime("%Y-%m-%d %H:%M")}
             updated[user] = at
@@ -1570,7 +1666,7 @@ def run_account(idx, acc, do_desktop):
     # 查询
     credits, paid = queryCredits(s)
     usage = queryUsage(s)
-    prof = s.get(BASE + "/v2/activity/growth/profile", timeout=25, verify=False).json().get("data", {})
+    prof = api_get(s, "/v2/activity/growth/profile", refresh_cb=refresh_session).get("data", {})
     energy = s.get(BASE + "/v2/activity/growth/energy", timeout=25, verify=False).json().get("data", {}).get("balance")
     streak = s.get(BASE + "/v2/activity/growth/streak", timeout=25, verify=False).json().get("data", {}).get("streak", {})
     summary["credits"] = credits
