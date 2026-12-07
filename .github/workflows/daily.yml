@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
   schedule:
     # 已指定 Asia/Shanghai，下面 cron 直接按北京时间解释，不用减 8 小时
-    # Beijing 07:07,10:07,and 15：07
+    # Beijing 07:07, 11:07, and 15:07
     - cron: '7 7 * * *'
       timezone: Asia/Shanghai
     - cron: '7 11 * * *'
       timezone: Asia/Shanghai
     - cron: '7 15 * * *'
       timezone: Asia/Shanghai
-    
+
 permissions:
   contents: write
 
@@ -53,19 +53,23 @@ jobs:
           fi
           python daily.py --no-desktop
 
+      # 关键：即使当日任务失败，只要 token 文件生成了也必须提交，
+      # 否则续期出来的新 RT/AT 会丢在临时 runner 里。
       - name: Persist rotated token
-        if: success()
+        if: always()
         run: |
           if [ ! -s wb_refresh_tokens.json ]; then
             echo "Token state file was not created"
             exit 1
           fi
+          python -c "import json; d=json.load(open('wb_refresh_tokens.json',encoding='utf-8')); assert len(d) >= 1"
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -f wb_refresh_tokens.json
           if git diff --cached --quiet; then
             echo "Token state is unchanged"
           else
             git commit -m "chore: update token state [skip ci]"
+            git pull --rebase -X theirs origin "$GITHUB_REF_NAME"
             git push
           fi
